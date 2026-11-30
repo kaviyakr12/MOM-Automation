@@ -2,6 +2,42 @@
 
 **An LLM-powered application that converts live audio recordings and uploaded audio/video files into structured Minutes of Meeting (MOM). It automates transcription, information extraction, summarization, and MOM generation, reducing manual effort and saving time spent on post-meeting documentation.**
 
+## Output Screenshots
+<p> Home page </p>
+
+<img width="946" height="485" alt="mom 5" src="https://github.com/user-attachments/assets/5ec427a4-2e9d-4280-9281-ed8cf6cc0b71" />
+
+<br>
+<br>
+
+<p> Live Recording Transcript </p>
+
+<img width="733" height="240" alt="mom 7" src="https://github.com/user-attachments/assets/468866e5-6f22-4d89-8aef-336ecb08d5b6" />
+
+<br>
+<br>
+
+<p> MOM Generated for uploaded file </p>
+
+<img width="935" height="485" alt="mom 1" src="https://github.com/user-attachments/assets/15178690-f31e-46e7-b45e-9d08e855a558" />
+
+<br>
+<br>
+
+<img width="939" height="485" alt="mom 2" src="https://github.com/user-attachments/assets/d48bebda-cb72-4f8d-96ba-6653482ee12b" />
+
+<br>
+<br>
+
+<img width="942" height="413" alt="mom 4" src="https://github.com/user-attachments/assets/072ada9c-82a5-4bd6-9fc6-facacba81db6" />
+
+## Project Structure 
+
+- **Transcription/**
+  - `mom.py` – Main Python application and workflow orchestration
+  - `mom.html` – Application interface and JavaScript functionality
+  - `README.md` – Project documentation
+
 
 ## Prerequisites
 
@@ -12,14 +48,7 @@
 - Mistral model
 - Microphone (for live audio recording)
 
-
-## Project Structure
-
-- **Transcription/**
-  - `mom.py` – Main Python application and workflow orchestration
-  - `mom.html` – Application interface and JavaScript functionality
-  - `README.md` – Project documentation
-
+  
 ## Technologies Used
 
 - Python                   –        Core application logic and workflow orchestration
