@@ -1,10 +1,8 @@
-import gc, os, re, ssl, json, queue, smtplib
+import gc, os, re, json, queue, shutil, wave
 import subprocess, tempfile, threading, time
 from datetime             import datetime
 from pathlib              import Path
-from email.mime.multipart import MIMEMultipart
-from email.mime.text      import MIMEText
-from concurrent.futures   import ThreadPoolExecutor, as_completed 
+from concurrent.futures   import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import requests
@@ -13,7 +11,6 @@ import webview
 # ══════════════════════════════════════════════════════════════════════
 #  CONSTANTS
 # ══════════════════════════════════════════════════════════════════════
-EMAILS_FILE         = Path.home() / ".mom_emails.json"
 SETTINGS_FILE       = Path.home() / ".mom_settings.json"
 
 OLLAMA_URL          = "http://localhost:11434"
@@ -32,6 +29,10 @@ LLM_SEND_CHARS      = 12000
 MIN_WORDS_PER_CHUNK = 6
 MIN_UNIQUE_WORDS    = 50
 
+# Discussion point count — dynamic based on transcript size
+DISCUSSION_MIN      = 4
+DISCUSSION_MAX      = 10
+
 WHISPER_INITIAL_PROMPT = (
     "This is a formal business meeting. Participants discuss project updates, "
     "timelines, decisions, approvals, and strategy. "
@@ -44,6 +45,24 @@ FILLERS = [
     r'\bactually\b', r'\bliterally\b', r'\bright\b(?=\s)',
     r'\bso\s+so\b', r'\blike\s+like\b',
 ]
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  DISCUSSION POINT COUNT — scales with transcript length
+#  Short meeting  (< 500 words)  → 4 points
+#  Medium meeting (500–1500)     → 5–7 points
+#  Long meeting   (> 1500 words) → 8–10 points
+# ══════════════════════════════════════════════════════════════════════
+def target_discussion_points(word_count: int) -> tuple:
+    """Return (min_points, max_points) based on transcript word count."""
+    if word_count < 500:
+        return 4, 5
+    elif word_count < 1000:
+        return 5, 7
+    elif word_count < 1500:
+        return 6, 8
+    else:
+        return 8, 10
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -101,29 +120,20 @@ def is_junk_chunk(text: str) -> bool:
 # ══════════════════════════════════════════════════════════════════════
 #  PERSISTENCE
 # ══════════════════════════════════════════════════════════════════════
-def load_saved_emails():
-    try:    return json.loads(EMAILS_FILE.read_text())
-    except: return []
-
-def save_email_ids(ids):
-    existing = load_saved_emails()
-    EMAILS_FILE.write_text(json.dumps(list(dict.fromkeys(existing + ids)), indent=2))
-
 def load_settings():
     defaults = {
-        "sender": "", "password": "",
-        "smtp": "smtp.gmail.com", "port": 465,
-        "model": "small",
-        "mic_device": "", "system_device": "",
-        "hf_token": "",
-        "ollama_model": OLLAMA_MODEL,
-        "summary_sentences": 8,
-        "language": "en",
+        "model":         "small",
+        "mic_device":    "",
+        "system_device": "",
+        "hf_token":      "",
+        "ollama_model":  OLLAMA_MODEL,
+        "language":      "en",
     }
     try:
         saved = json.loads(SETTINGS_FILE.read_text())
         defaults.update(saved)
-    except: pass
+    except:
+        pass
     return defaults
 
 def save_settings_file(d):
@@ -298,24 +308,83 @@ class LiveRecorder:
 # ══════════════════════════════════════════════════════════════════════
 #  FFMPEG AUDIO EXTRACTOR
 # ══════════════════════════════════════════════════════════════════════
+def find_ffmpeg():
+    """Locate ffmpeg: system PATH first, then the bundled imageio-ffmpeg binary."""
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
 def ffmpeg_to_wav(input_path, on_status=None):
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        _st(on_status, "ffmpeg not found — using the original file.")
+        return str(input_path), False
     tmp = tempfile.mktemp(suffix=".wav")
     _st(on_status, "Extracting audio with ffmpeg...")
     try:
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", str(input_path), "-vn",
+            [ffmpeg, "-y", "-i", str(input_path), "-vn",
              "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tmp],
             capture_output=True, timeout=600)
         if proc.returncode == 0 and Path(tmp).exists() and Path(tmp).stat().st_size > 4096:
-            _st(on_status, "Audio extracted")
+            _st(on_status, "Audio extracted.")
             return tmp, True
-        _st(on_status, "ffmpeg produced empty file -- using original")
+        _st(on_status, "ffmpeg produced an empty file — using the original.")
     except Exception as e:
         _st(on_status, f"ffmpeg error: {e}")
     try:
         if Path(tmp).exists(): os.remove(tmp)
     except: pass
     return str(input_path), False
+
+
+def load_audio_16k(path, on_status=None):
+    """
+    Load any audio/video file as a 16 kHz mono float32 array.
+    Strategies, in order:
+      1. faster-whisper's built-in decoder (PyAV) — no ffmpeg install needed
+      2. ffmpeg (system PATH or imageio-ffmpeg) -> WAV -> wave module
+      3. librosa
+    """
+    try:
+        from faster_whisper.audio import decode_audio
+        audio = decode_audio(str(path), sampling_rate=SAMPLE_RATE)
+        if audio is not None and len(audio) > 0:
+            _st(on_status, "Audio loaded (built-in decoder).")
+            return np.asarray(audio, dtype=np.float32)
+    except Exception as e:
+        _st(on_status, f"Built-in decoder failed ({e}) — trying ffmpeg.")
+
+    wav_path, is_temp = ffmpeg_to_wav(path, on_status)
+    try:
+        if is_temp:
+            with wave.open(wav_path, "rb") as wf:
+                frames = wf.readframes(wf.getnframes())
+            audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+            if len(audio) > 0:
+                return audio
+    except Exception as e:
+        _st(on_status, f"WAV read failed: {e}")
+    finally:
+        if is_temp:
+            try: os.remove(wav_path)
+            except: pass
+
+    try:
+        import librosa
+        audio, _ = librosa.load(str(path), sr=SAMPLE_RATE, mono=True)
+        return audio.astype(np.float32)
+    except Exception as e:
+        _st(on_status, f"Could not load audio: {e}")
+
+    _st(on_status, "Audio could not be decoded. Run: pip install faster-whisper imageio-ffmpeg")
+    return None
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -331,15 +400,18 @@ class Transcriber:
         _st(on_status, f"Loading Faster-Whisper '{model_name}' (int8)...")
         try:
             from faster_whisper import WhisperModel
-            import torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            try:
+                import torch
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+            except ImportError:
+                device = "cpu"   # torch is optional; CPU works without it
             model  = WhisperModel(model_name, device=device, compute_type="int8",
                                   cpu_threads=os.cpu_count())
             self._model_cache[model_name] = model
-            _st(on_status, f"Faster-Whisper ready ({device})")
+            _st(on_status, f"Faster-Whisper ready ({device}).")
             return model
         except ImportError:
-            _st(on_status, "faster-whisper not installed. pip install faster-whisper")
+            _st(on_status, "faster-whisper not installed. Run: pip install faster-whisper")
             raise
 
     def _transcribe_audio(self, model, audio_np, on_status=None, language="en"):
@@ -410,15 +482,8 @@ class Transcriber:
 
     def transcribe_file(self, filepath, model_name="small",
                         on_status=None, language="en"):
-        wav_path, is_temp = ffmpeg_to_wav(filepath, on_status)
-        try:
-            import librosa
-            audio, _ = librosa.load(wav_path, sr=16000, mono=True)
-        except Exception as e:
-            _st(on_status, f"Failed to load audio: {e}")
-            if is_temp:
-                try: os.remove(wav_path)
-                except: pass
+        audio = load_audio_16k(filepath, on_status)
+        if audio is None or len(audio) == 0:
             return "", [], []
 
         chunk_samples = FILE_CHUNK_SECS * SAMPLE_RATE
@@ -462,8 +527,8 @@ class Transcriber:
                 except Exception as e:
                     _st(on_status, f"Chunk {idx+1} error: {e}")
 
-        if silent_count: _st(on_status, f"Skipped {silent_count} silent chunk(s)")
-        if junk_count:   _st(on_status, f"Filtered {junk_count} junk chunk(s)")
+        if silent_count: _st(on_status, f"Skipped {silent_count} silent chunk(s).")
+        if junk_count:   _st(on_status, f"Filtered {junk_count} junk chunk(s).")
 
         all_segments, chunk_texts, full_parts = [], [], []
         for idx in sorted(results):
@@ -473,11 +538,7 @@ class Transcriber:
             all_segments.extend(segs)
 
         full_text = " ".join(full_parts)
-        _st(on_status, f"Transcription complete: {len(full_text.split())} words")
-
-        if is_temp:
-            try: os.remove(wav_path)
-            except: pass
+        _st(on_status, f"Transcription complete: {len(full_text.split())} words.")
 
         return full_text, all_segments, chunk_texts
 
@@ -491,7 +552,7 @@ class Transcriber:
                 seen.add(n)
                 sentences.append(s.strip())
                 if on_sentence: on_sentence(s.strip())
-        _st(on_status, f"Processed -- {len(sentences)} sentences")
+        _st(on_status, f"Processed — {len(sentences)} sentences.")
         return " ".join(sentences)
 
 
@@ -513,7 +574,7 @@ class Diarizer:
                 "pyannote/speaker-diarization-3.0", use_auth_token=self.hf_token)
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             self._pipeline = self._pipeline.to(device)
-            _st(on_status, f"Diarization ready ({device})")
+            _st(on_status, f"Diarization ready ({device}).")
             return self._pipeline
         except Exception as e:
             _st(on_status, f"Diarization error: {e}")
@@ -521,7 +582,7 @@ class Diarizer:
 
     def diarize(self, audio_path, whisper_segments, on_status=None):
         if not self.hf_token or not self.hf_token.startswith("hf_"):
-            _st(on_status, "No HF token -- skipping diarization")
+            _st(on_status, "No HF token — skipping diarization.")
             return [{"speaker": "Unknown", "start": s["start"],
                      "end": s["end"], "text": s["text"]}
                     for s in whisper_segments if s.get("text")]
@@ -556,25 +617,8 @@ class Diarizer:
 
 
 # ======================================================================
-#  ENTITY EXTRACTOR  -- dates, orgs only (no attendees needed)
+#  JSON REPAIR UTILITY
 # ======================================================================
-class Extractor:
-    def extract(self, transcript, on_status=None):
-        _st(on_status, "Extracting meeting metadata (dates, orgs)...")
-        return self._spacy(transcript)
-
-    def _spacy(self, transcript):
-        try:
-            import spacy
-            nlp = spacy.load("en_core_web_sm")
-            doc = nlp(transcript[:100000])
-            dates = list(set(e.text for e in doc.ents if e.label_ == "DATE"))
-            orgs  = list(set(e.text for e in doc.ents if e.label_ == "ORG"))
-            return {"dates": dates, "orgs": orgs}
-        except Exception:
-            return {"dates": [], "orgs": []}
-
-
 def repair_truncated_json(raw: str) -> str:
     s = raw.strip()
     last_clean = max(
@@ -586,31 +630,22 @@ def repair_truncated_json(raw: str) -> str:
     if last_clean > len(s) // 2:
         s = s[:last_clean + 1]
 
-    in_string  = False
-    escape     = False
+    in_string     = False
+    escape        = False
     open_braces   = 0
     open_brackets = 0
     for ch in s:
-        if escape:
-            escape = False
-            continue
-        if ch == '\\' and in_string:
-            escape = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == '{':  open_braces   += 1
-        elif ch == '}': open_braces   -= 1
-        elif ch == '[': open_brackets += 1
-        elif ch == ']': open_brackets -= 1
+        if escape:            escape = False;  continue
+        if ch == '\\' and in_string: escape = True; continue
+        if ch == '"':         in_string = not in_string; continue
+        if in_string:         continue
+        if ch == '{':         open_braces   += 1
+        elif ch == '}':       open_braces   -= 1
+        elif ch == '[':       open_brackets += 1
+        elif ch == ']':       open_brackets -= 1
 
-    if open_brackets > 0:
-        s += ']' * open_brackets
-    if open_braces > 0:
-        s += '}' * open_braces
+    if open_brackets > 0: s += ']' * open_brackets
+    if open_braces   > 0: s += '}' * open_braces
     return s
 
 
@@ -622,18 +657,13 @@ def parse_mom_json(raw: str):
 
     def _extract_and_parse(s):
         m = re.search(r'\{.*\}', s, re.DOTALL)
-        if not m:
-            return None
-        try:
-            return json.loads(m.group())
-        except (json.JSONDecodeError, TypeError):
-            return None
+        if not m: return None
+        try:    return json.loads(m.group())
+        except: return None
 
     def _to_list(v):
-        if isinstance(v, list):
-            return [str(i).strip() for i in v if str(i).strip()]
-        if isinstance(v, str):
-            return [s.strip() for s in v.split('\n') if s.strip()]
+        if isinstance(v, list):  return [str(i).strip() for i in v if str(i).strip()]
+        if isinstance(v, str):   return [s.strip() for s in v.split('\n') if s.strip()]
         return []
 
     def _build(obj):
@@ -645,38 +675,32 @@ def parse_mom_json(raw: str):
         }
 
     obj = _extract_and_parse(text)
-    if obj:
-        return _build(obj)
+    if obj: return _build(obj)
 
     repaired = repair_truncated_json(text)
     obj = _extract_and_parse(repaired)
-    if obj:
-        return _build(obj)
+    if obj: return _build(obj)
 
     return None
 
 
 def fallback_parse_mom(raw: str) -> dict:
-    sections = {"agenda": [], "discussion": [], "decisions": [], "next_steps": []}
-    current  = None
+    sections   = {"agenda": [], "discussion": [], "decisions": [], "next_steps": []}
+    current    = None
     header_map = {
-        r'agenda|topic':                   "agenda",
-        r'discussion|key.?point|summary':  "discussion",
-        r'decision':                       "decisions",
-        r'next.?step|follow':              "next_steps",
+        r'agenda|topic':                  "agenda",
+        r'discussion|key.?point|summary': "discussion",
+        r'decision':                      "decisions",
+        r'next.?step|follow':             "next_steps",
     }
     for line in raw.splitlines():
         stripped = line.strip()
-        if not stripped:
-            continue
+        if not stripped: continue
         matched = False
         for pattern, key in header_map.items():
             if re.search(pattern, stripped, re.IGNORECASE) and len(stripped) < 80:
-                current = key
-                matched = True
-                break
-        if matched:
-            continue
+                current = key; matched = True; break
+        if matched: continue
         if current and re.match(r'^[-*\u2022\d]', stripped):
             clean = re.sub(r'^[-*\u2022\d]+[.)]\s*', '', stripped).strip()
             if clean and len(clean) > 5:
@@ -685,24 +709,12 @@ def fallback_parse_mom(raw: str) -> dict:
 
 
 def _strip_leading_names(text: str) -> str:
-    """
-    Remove leading name references from next-step entries.
-    Patterns removed:
-      - "John will ..."           -> "Will ..."  (capitalised)
-      - "John to ..."             -> "To ..."
-      - "John / Sarah to ..."     -> "To ..."
-      - "[Name]: ..."             -> "..."
-      - "Action: John — ..."      -> "..."
-    """
-    # Remove bracketed name prefix: [Name]: text
+    """Remove person-name prefixes from next-step entries."""
     text = re.sub(r'^\[[^\]]+\]:\s*', '', text).strip()
-    # Remove "Name — rest" or "Name: rest" at start (single name, no verb yet)
     text = re.sub(r'^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\s*[:\u2014\-]\s*', '', text).strip()
-    # Remove "Name will/to/should ..." -> keep "will/to/should ..."
     text = re.sub(
         r'^(?:[A-Z][a-z]+(?:\s*/\s*[A-Z][a-z]+)*)\s+(?=will\b|to\b|should\b|needs?\b|must\b|is\b|are\b)',
         '', text, flags=re.IGNORECASE).strip()
-    # Capitalise first letter
     if text:
         text = text[0].upper() + text[1:]
     return text
@@ -717,8 +729,8 @@ class Summariser:
         return remove_fillers(clean_transcript(text))
 
     def _ollama_call(self, prompt: str, model: str, on_status,
-                     num_predict: int = 2800, label: str = "LLM"):
-        read_timeout = max(360, int(num_predict * 1.1))
+                     num_predict: int = 3200, label: str = "LLM"):
+        read_timeout = max(420, int(num_predict * 1.2))
         try:
             resp = requests.post(
                 f"{OLLAMA_URL}/api/generate",
@@ -753,7 +765,7 @@ class Summariser:
             result = "".join(parts).strip()
             return result if result else None
         except requests.exceptions.Timeout:
-            _st(on_status, f"{label} timed out -- extractive fallback")
+            _st(on_status, f"{label} timed out — extractive fallback.")
         except Exception as e:
             _st(on_status, f"{label} error: {e}")
         return None
@@ -771,134 +783,164 @@ class Summariser:
                 sentences = sent_tokenize(text)[:n]
             except Exception:
                 sentences = [text[:1500]]
-        return {
-            "agenda":     [],
-            "discussion": sentences,
-            "decisions":  [],
-            "next_steps": [],
-        }
+        return {"agenda": [], "discussion": sentences, "decisions": [], "next_steps": []}
 
     @staticmethod
-    def _build_json_prompt(context: str) -> str:
+    def _build_json_prompt(context: str, min_pts: int, max_pts: int) -> str:
+        """
+        Build the LLM prompt with dynamic discussion point targets.
+        min_pts / max_pts are derived from transcript word count so that
+        short meetings get fewer points and long meetings get more.
+
+        Grammar / spelling quality is enforced by explicit rules in the prompt.
+        """
         return (
-            "You are a professional meeting secretary. Your output is a single JSON object.\n\n"
-            "BEFORE writing JSON, do these steps mentally:\n"
-            "  STEP 1 -- Read the full transcript and identify the major themes.\n"
-            "            Group closely related sub-topics into ONE point.\n"
-            "            You must produce BETWEEN 5 AND 10 discussion points. Never more than 10.\n"
-            "  STEP 2 -- For each point, draft exactly 2 sentences:\n"
-            "            Sentence 1 — what topic was raised and what was said about it.\n"
-            "            Sentence 2 — the context, outcome, importance, or detail from the transcript.\n"
-            "            Each point string = those 2 sentences joined together. No keywords. No fragments.\n"
-            "  STEP 3 -- Identify explicit decisions and next steps.\n\n"
-            "OUTPUT: Return ONLY valid JSON. No prose. No markdown. No backticks.\n\n"
+            "You are a professional meeting secretary producing formal minutes.\n"
+            "Your output must be a single, valid JSON object — no prose, no markdown, no backticks.\n\n"
+
+            "═══════════════════════════════════════════════════════\n"
+            "STEP 1 — READ AND THEME\n"
+            "═══════════════════════════════════════════════════════\n"
+            "  • Read the full transcript carefully.\n"
+            "  • Identify the distinct major themes discussed.\n"
+            f"  • You must produce BETWEEN {min_pts} AND {max_pts} discussion points.\n"
+            "  • Group closely related sub-topics into a single point.\n"
+            "  • If the transcript is short, fewer points are better; if long, use more.\n\n"
+
+            "STEP 2 — DRAFT EACH DISCUSSION POINT\n"
+            "═══════════════════════════════════════════════════════\n"
+            "  Each point MUST consist of EXACTLY TWO complete sentences:\n"
+            "    Sentence 1 — State the topic clearly and summarise what was said.\n"
+            "    Sentence 2 — Provide the context, outcome, significance, or key detail.\n"
+            "  Join the two sentences into one string separated by a single space.\n\n"
+
+            "STEP 3 — QUALITY CHECKS BEFORE WRITING JSON\n"
+            "═══════════════════════════════════════════════════════\n"
+            "  GRAMMAR & SPELLING (critical):\n"
+            "    • Every sentence must be grammatically correct and complete.\n"
+            "    • Use formal, professional British English.\n"
+            "    • Check spelling carefully — no typos, contractions, or colloquialisms.\n"
+            "    • Each sentence must have a subject, a verb, and an object or complement.\n"
+            "    • Do NOT use sentence fragments, run-on sentences, or bullet-style phrases.\n\n"
+            "  CONTENT:\n"
+            "    • Include specific details from the transcript: figures, dates, product names, tools.\n"
+            "    • Do not copy verbatim — paraphrase professionally.\n"
+            "    • Do not invent facts not present in the transcript.\n\n"
+
+            "JSON SCHEMA:\n"
+            "═══════════════════════════════════════════════════════\n"
             "{\n"
             '  "agenda": [\n'
-            '    "Brief label for the main subject of this meeting"\n'
+            '    "Concise label for the primary subject of this meeting (5–10 words)."\n'
             '  ],\n'
             '  "discussion": [\n'
-            '    "Two-sentence point: first sentence states the topic and what was discussed. Second sentence gives context, outcome, or key detail from the transcript.",\n'
-            '    "... up to 10 points maximum. Consolidate related sub-topics. Never exceed 10."\n'
+            '    "First complete sentence stating the topic and what was discussed. '
+            'Second complete sentence providing context, outcome, or key detail.",\n'
+            f'    "... repeat for each point. Minimum {min_pts}, maximum {max_pts} points total."\n'
             '  ],\n'
             '  "decisions": [\n'
-            '    "What was decided. Effective date or condition if stated."\n'
+            '    "State clearly what was decided. Include any condition or effective date if mentioned."\n'
             '  ],\n'
             '  "next_steps": [\n'
-            '    "Specific follow-up or action item — describe WHAT needs to be done, not WHO will do it. No names."\n'
+            '    "Describe the action or task to be completed. Do not mention any person\'s name."\n'
             '  ]\n'
             "}\n\n"
-            "STRICT RULES:\n\n"
-            "  DISCUSSION (most important):\n"
-            "    - MAXIMUM 10 points. MINIMUM 5 points. Hard limits.\n"
-            "    - Every point MUST be exactly 2 full sentences.\n"
-            "    - Include specifics: tool names, percentages, dates, product names.\n\n"
+
+            "STRICT RULES — VIOLATIONS WILL CAUSE THE OUTPUT TO BE REJECTED:\n"
+            "═══════════════════════════════════════════════════════\n"
+            "  DISCUSSION:\n"
+            f"    ✗ Fewer than {min_pts} points → INVALID.\n"
+            f"    ✗ More than {max_pts} points → INVALID.\n"
+            "    ✗ Any point with fewer than 20 words → INVALID (too brief to be two sentences).\n"
+            "    ✗ Keyword-only entries (e.g. 'Budget review') → INVALID.\n"
+            "    ✓ Every point = exactly two grammatically complete sentences.\n\n"
             "  NEXT STEPS:\n"
-            "    - Describe the ACTION or TASK only. Do NOT mention any person's name.\n"
-            "    - BAD: 'John to send the report by Friday'\n"
-            "    - GOOD: 'Send the report by Friday'\n"
-            "    - BAD: 'Alice will schedule the follow-up meeting'\n"
-            "    - GOOD: 'Schedule the follow-up meeting'\n\n"
+            "    ✗ 'John will send the report' → INVALID (contains a name).\n"
+            "    ✓ 'The quarterly report is to be circulated to all stakeholders by Friday.' → VALID.\n\n"
             "  DECISIONS:\n"
-            "    - Only explicit decisions: 'agreed', 'decided', 'approved', 'confirmed'.\n"
-            "    - Do NOT mention who decided — describe WHAT was decided.\n"
-            "    - If none: [\"No formal decisions recorded\"]\n\n"
+            "    ✗ 'No decisions made' as a sentence → use empty array [] if truly none.\n"
+            "    ✓ Only record explicit agreements, approvals, or confirmations.\n\n"
             "  GENERAL:\n"
-            "    - Only use facts from the transcript. Do not invent anything.\n"
-            "    - Do not copy transcript sentences verbatim — paraphrase professionally.\n\n"
+            "    ✗ Do not include a 'participants' key.\n"
+            "    ✗ Do not end with 'End of Minutes' or any closing phrase.\n"
+            "    ✓ Return ONLY the JSON object. Nothing else.\n\n"
+
             "MEETING TRANSCRIPT:\n"
-            "------------------------------------------------------------\n"
+            "───────────────────────────────────────────────────────\n"
             f"{context}\n"
-            "------------------------------------------------------------\n"
+            "───────────────────────────────────────────────────────\n"
         )
 
-    def _enforce_discussion_rules(self, sections: dict, on_status) -> dict:
-        MAX_POINTS = 10
-        MIN_WORDS  = 18
+    def _enforce_rules(self, sections: dict, min_pts: int, max_pts: int,
+                       on_status) -> dict:
+        """
+        Post-processing safety net:
+          1. Drop any discussion point shorter than 20 words (fragment / keyword).
+          2. Cap at max_pts.
+          3. Strip person-name prefixes from next_steps.
+        """
+        MIN_WORDS = 20
 
-        raw   = sections.get("discussion", [])
-        valid = [p for p in raw if len(p.split()) >= MIN_WORDS]
+        raw     = sections.get("discussion", [])
+        valid   = [p for p in raw if len(p.split()) >= MIN_WORDS]
         dropped = len(raw) - len(valid)
         if dropped:
             _st(on_status,
-                f"Dropped {dropped} keyword fragment(s) from discussion "
-                f"(< {MIN_WORDS} words)")
+                f"Dropped {dropped} fragment(s) from discussion (< {MIN_WORDS} words).")
 
-        if len(valid) > MAX_POINTS:
-            _st(on_status,
-                f"Capping discussion: {len(valid)} -> {MAX_POINTS} points")
-            valid = valid[:MAX_POINTS]
+        if len(valid) > max_pts:
+            _st(on_status, f"Capping discussion: {len(valid)} → {max_pts} points.")
+            valid = valid[:max_pts]
 
         sections["discussion"] = valid
-
-        # Strip leading names from next_steps
         sections["next_steps"] = [
             _strip_leading_names(s) for s in sections.get("next_steps", [])
         ]
-
         return sections
 
-    def _run_llm(self, context: str, model: str, on_status,
-                 num_predict: int = 2800, label: str = "MOM"):
+    def _run_llm(self, context: str, model: str, word_count: int,
+                 on_status, label: str = "MOM") -> dict | None:
         if not check_ollama():
-            _st(on_status, "Ollama not running -- extractive fallback")
+            _st(on_status, "Ollama is not running — using extractive fallback.")
             return None
 
-        _st(on_status, f"Generating MOM with {model} "
-                       f"(num_ctx={OLLAMA_CTX}, num_predict={num_predict}, "
-                       f"temp=0, seed=42)...")
+        min_pts, max_pts = target_discussion_points(word_count)
+        _st(on_status,
+            f"Generating MOM — model={model}, "
+            f"words={word_count}, target={min_pts}–{max_pts} discussion points...")
+
         raw = self._ollama_call(
-            self._build_json_prompt(context),
-            model, on_status,
-            num_predict=num_predict, label=label)
+            self._build_json_prompt(context, min_pts, max_pts),
+            model, on_status, num_predict=3200, label=label)
 
         if not raw:
-            _st(on_status, "LLM returned empty -- extractive fallback")
+            _st(on_status, "LLM returned no output — using extractive fallback.")
             return None
 
         sections = parse_mom_json(raw)
         if sections:
-            sections = self._enforce_discussion_rules(sections, on_status)
+            sections = self._enforce_rules(sections, min_pts, max_pts, on_status)
             _st(on_status,
-                f"MOM ready -- "
-                f"{len(sections.get('discussion', []))} discussion point(s), "
-                f"{len(sections.get('decisions', []))} decision(s)")
+                f"MOM ready — {len(sections.get('discussion', []))} discussion point(s), "
+                f"{len(sections.get('decisions', []))} decision(s).")
             return sections
 
-        _st(on_status, "JSON parse+repair failed -- trying line-based parser")
+        _st(on_status, "JSON parse failed — trying line-based parser.")
         sections = fallback_parse_mom(raw)
         if any(sections.values()):
-            sections = self._enforce_discussion_rules(sections, on_status)
+            sections = self._enforce_rules(sections, min_pts, max_pts, on_status)
             _st(on_status,
-                f"Line parser: {len(sections.get('discussion', []))} point(s)")
+                f"Line parser: {len(sections.get('discussion', []))} point(s).")
             return sections
 
-        _st(on_status, "Line parser found nothing -- extractive fallback")
+        _st(on_status, "Line parser found nothing — using extractive fallback.")
         return None
 
-    def summarise(self, transcript: str, speaker_turns=None, n: int = 8,
+    def summarise(self, transcript: str, speaker_turns=None, n: int = 7,
                   on_status=None, model: str = None) -> dict:
         ollama_model = model or OLLAMA_MODEL
         cleaned      = self._prepare(transcript)
+        word_count   = len(cleaned.split())
 
         context = (
             "\n".join(f"[{t['speaker']}]: {t['text']}"
@@ -907,65 +949,74 @@ class Summariser:
         )
 
         if not context.strip():
-            return {"agenda": [], "discussion": ["No content found."],
+            return {"agenda": [], "discussion": ["No content was found in the transcript."],
                     "decisions": [], "next_steps": []}
 
         qc = transcript_quality(cleaned)
-        _st(on_status, f"Quality: {qc['unique_count']} unique words, "
-                       f"freq={qc['top_word_freq']} -- "
-                       f"{'GOOD' if qc['is_good'] else 'LOW'}")
+        _st(on_status,
+            f"Quality check: {qc['unique_count']} unique words, "
+            f"top-word frequency={qc['top_word_freq']} — "
+            f"{'GOOD' if qc['is_good'] else 'LOW QUALITY'}.")
         if not qc["is_good"]:
-            _st(on_status, "Low quality transcript -- extractive fallback")
-            return self._extractive(cleaned, n, on_status)
+            _st(on_status, "Low-quality transcript detected — using extractive fallback.")
+            _, max_pts = target_discussion_points(word_count)
+            return self._extractive(cleaned, max_pts, on_status)
 
-        result = self._run_llm(context, ollama_model, on_status,
-                               num_predict=2800, label="Live MOM")
-        return result if result else self._extractive(cleaned, n, on_status)
+        result = self._run_llm(context, ollama_model, word_count, on_status, "Live MOM")
+        if result:
+            return result
+        _, max_pts = target_discussion_points(word_count)
+        return self._extractive(cleaned, max_pts, on_status)
 
     def summarise_from_chunks(self, chunk_texts: list, model: str = None,
                               on_status=None) -> dict:
         if not chunk_texts:
-            return {"agenda": [], "discussion": ["No content."],
+            return {"agenda": [], "discussion": ["No content was provided."],
                     "decisions": [], "next_steps": []}
 
         ollama_model = model or OLLAMA_MODEL
         merged       = self._prepare(" ".join(chunk_texts))
+        word_count   = len(merged.split())
 
         if not merged.strip():
-            return {"agenda": [], "discussion": ["Transcript empty or all noise."],
+            return {"agenda": [], "discussion": ["The transcript appears to be empty or contains only noise."],
                     "decisions": [], "next_steps": []}
 
         qc = transcript_quality(merged)
         _st(on_status,
-            f"Quality: {qc['word_count']} words, {qc['unique_count']} unique, "
-            f"freq={qc['top_word_freq']} -- {'GOOD' if qc['is_good'] else 'LOW'}")
+            f"Quality check: {qc['word_count']} words, {qc['unique_count']} unique, "
+            f"top-word frequency={qc['top_word_freq']} — "
+            f"{'GOOD' if qc['is_good'] else 'LOW QUALITY'}.")
 
         if not qc["is_good"]:
-            _st(on_status, "Low quality transcript -- extractive fallback")
-            return self._extractive(merged, n=10, on_status=on_status)
+            _st(on_status, "Low-quality transcript detected — using extractive fallback.")
+            _, max_pts = target_discussion_points(word_count)
+            return self._extractive(merged, max_pts, on_status)
 
         context = merged[:LLM_SEND_CHARS]
         if len(merged) > LLM_SEND_CHARS:
             pct = int(LLM_SEND_CHARS / len(merged) * 100)
-            _st(on_status, f"Sending first {pct}% of transcript ({LLM_SEND_CHARS} chars)")
+            _st(on_status,
+                f"Sending the first {pct}% of the transcript ({LLM_SEND_CHARS} characters).")
         else:
-            _st(on_status, "Full transcript fits in context window")
+            _st(on_status, "Full transcript fits within the context window.")
 
-        result = self._run_llm(context, ollama_model, on_status,
-                               num_predict=2800, label="File MOM")
-        return result if result else self._extractive(merged, n=10, on_status=on_status)
+        result = self._run_llm(context, ollama_model, word_count, on_status, "File MOM")
+        if result:
+            return result
+        _, max_pts = target_discussion_points(word_count)
+        return self._extractive(merged, max_pts, on_status)
 
 
 # ======================================================================
 #  MOM BODY BUILDER
 #
-#  Sections: Meeting Details + Agenda + Discussion + Decisions + Next Steps
-#  Removed:  Participants, End-of-Meeting footer
-#  Regards:  Meeting Organizer
+#  Header : Title, Date & Time, Source, Prepared By  (4 fields only)
+#  Sections: Agenda, Discussion, Decisions, Next Steps
+#  Footer  : Regards / Organizer  (no "End of Minutes")
 # ======================================================================
 def build_mom_body(mom: dict, sections: dict) -> str:
-    SEP1 = "=" * 62
-    SEP2 = "=" * 62
+    SEP = "=" * 62
 
     def fmt_list(items: list, fallback: str = "None recorded.") -> str:
         if not items:
@@ -982,7 +1033,11 @@ def build_mom_body(mom: dict, sections: dict) -> str:
                     lines.append(current.rstrip())
                     current = indent + word
                 else:
-                    current = (current + " " + word) if current.rstrip() != prefix.rstrip() else current + word
+                    current = (
+                        (current + " " + word)
+                        if current.rstrip() != prefix.rstrip()
+                        else current + word
+                    )
             if current.strip():
                 lines.append(current.rstrip())
             out.append("\n".join(lines))
@@ -993,37 +1048,32 @@ def build_mom_body(mom: dict, sections: dict) -> str:
     decisions  = sections.get("decisions",  [])
     next_steps = sections.get("next_steps", [])
 
-    dates_str = ", ".join(mom["dates"]) if mom.get("dates") else "Not referenced"
-    orgs_str  = ", ".join(mom["orgs"])  if mom.get("orgs")  else "Not referenced"
-
     return (
-        f"\n{SEP1}\n"
+        f"\n{SEP}\n"
         f"  MINUTES OF MEETING\n"
-        f"{SEP1}\n\n"
-        f"  Title          : {mom['title']}\n"
-        f"  Date & Time    : {mom['date']}\n"
-        f"  Source         : {mom.get('source', 'Recording')}\n"
-        f"  Prepared By    : MOM Tool (auto-generated)\n"
-        f"  Date References: {dates_str}\n"
-        f"  Organisations  : {orgs_str}\n\n"
-        f"{SEP2}\n"
+        f"{SEP}\n\n"
+        f"  Title       : {mom['title']}\n"
+        f"  Date & Time : {mom['date']}\n"
+        f"  Source      : {mom.get('source', 'Recording')}\n"
+        f"  Prepared By : Organizer\n\n"
+        f"{SEP}\n"
         f"  1.  AGENDA / TOPICS COVERED\n"
-        f"{SEP2}\n"
-        f"{fmt_list(agenda, 'No agenda items identified.')}\n\n"
-        f"{SEP2}\n"
+        f"{SEP}\n"
+        f"{fmt_list(agenda, 'No agenda items were identified.')}\n\n"
+        f"{SEP}\n"
         f"  2.  KEY DISCUSSION POINTS\n"
-        f"{SEP2}\n"
-        f"{fmt_list(discussion, 'No discussion points recorded.')}\n\n"
-        f"{SEP2}\n"
+        f"{SEP}\n"
+        f"{fmt_list(discussion, 'No discussion points were recorded.')}\n\n"
+        f"{SEP}\n"
         f"  3.  DECISIONS MADE\n"
-        f"{SEP2}\n"
-        f"{fmt_list(decisions, 'No formal decisions recorded.')}\n\n"
-        f"{SEP2}\n"
+        f"{SEP}\n"
+        f"{fmt_list(decisions, 'No formal decisions were recorded.')}\n\n"
+        f"{SEP}\n"
         f"  4.  NEXT STEPS\n"
-        f"{SEP2}\n"
-        f"{fmt_list(next_steps, 'No next steps mentioned.')}\n\n"
+        f"{SEP}\n"
+        f"{fmt_list(next_steps, 'No next steps were mentioned.')}\n\n"
         f"Regards,\n"
-        f"Meeting Organizer\n"
+        f"Organizer\n"
     )
 
 
@@ -1032,15 +1082,14 @@ def build_mom_body(mom: dict, sections: dict) -> str:
 # ======================================================================
 class API:
     def __init__(self):
-        self.recorder        = None
-        self.rec_thread      = None
-        self.audio_q         = queue.Queue()
-        self.upload_path     = None
-        self.window          = None
-        self.live_transcript = ""
-        self.transcriber     = Transcriber()
-        self.extractor       = Extractor()
-        self.summariser      = Summariser()
+        self._recorder        = None
+        self._rec_thread      = None
+        self._audio_q         = queue.Queue()
+        self._upload_path     = None
+        self._window          = None
+        self._live_transcript = ""
+        self._transcriber     = Transcriber()
+        self._summariser      = Summariser()
         self._diarizer       = None
 
     def _diarizer_for(self, hf_token):
@@ -1049,15 +1098,15 @@ class API:
         return self._diarizer
 
     def _jlog(self, msg, cls="ok"):
-        if self.window:
+        if self._window:
             try:
-                self.window.evaluate_js(f'window.log({json.dumps(str(msg))},"{cls}")')
+                self._window.evaluate_js(f'window.log({json.dumps(str(msg))},"{cls}")')
             except: pass
 
     def _jsentence(self, s):
-        if self.window:
+        if self._window:
             try:
-                self.window.evaluate_js(f'window.appendTranscript({json.dumps(s)})')
+                self._window.evaluate_js(f'window.appendTranscript({json.dumps(s)})')
             except: pass
 
     def get_audio_devices(self):
@@ -1076,54 +1125,57 @@ class API:
         system_device = params.get("system_device") or settings.get("system_device") or None
         language      = settings.get("language", "en")
 
-        self.audio_q    = queue.Queue()
-        self.recorder   = LiveRecorder(self.audio_q, mic_device=mic_device,
+        self._audio_q    = queue.Queue()
+        self._recorder   = LiveRecorder(self._audio_q,
+                                       mic_device=mic_device,
                                        system_device=system_device)
-        self.rec_thread = threading.Thread(target=self.recorder.start, daemon=True)
-        self.rec_thread.start()
+        self._rec_thread = threading.Thread(target=self._recorder.start, daemon=True)
+        self._rec_thread.start()
 
         def run_transcription():
             try:
-                text = self.transcriber.transcribe_live(
-                    self.audio_q,
+                text = self._transcriber.transcribe_live(
+                    self._audio_q,
                     model_name=settings.get("model", "small"),
                     on_status=self._jlog,
                     on_sentence=self._jsentence,
                     language=language)
-                self.live_transcript = text
+                self._live_transcript = text
             except Exception as e:
                 self._jlog(f"Live transcription error: {e}", "err")
 
         threading.Thread(target=run_transcription, daemon=True).start()
-        src = "Mic only" if not system_device else f"Mic + System ({system_device[:30]})"
-        self._jlog(f"Recording started -- {src} | lang={language}")
+        src = ("Microphone only"
+               if not system_device
+               else f"Microphone + System ({system_device[:30]})")
+        self._jlog(f"Recording started — {src} | language={language}")
         return {"ok": True, "source": src}
 
     def stop_recording(self):
-        if self.recorder: self.recorder.stop()
+        if self._recorder: self._recorder.stop()
         return "ok"
 
     def pause_recording(self):
-        if self.recorder: self.recorder.pause()
+        if self._recorder: self._recorder.pause()
         return "ok"
 
     def resume_recording(self):
-        if self.recorder: self.recorder.resume()
+        if self._recorder: self._recorder.resume()
         return "ok"
 
     def get_vu_level(self):
-        return round(self.recorder.rms, 3) if self.recorder else 0.0
+        return round(self._recorder.rms, 3) if self._recorder else 0.0
 
     def upload_file(self):
-        result = self.window.create_file_dialog(
+        result = self._window.create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=False,
             file_types=(
                 'Audio and Video (*.mp3;*.mp4;*.wav;*.m4a;*.ogg;*.flac;*.mkv;*.avi;*.mov;*.webm)',
                 'All files (*.*)'
             ))
         if result and len(result) > 0:
-            self.upload_path = result[0]
-            return {"path": self.upload_path, "name": Path(self.upload_path).name}
+            self._upload_path = result[0]
+            return {"path": self._upload_path, "name": Path(self._upload_path).name}
         return None
 
     def generate_mom_from_file(self, params=None):
@@ -1141,34 +1193,39 @@ class API:
         language          = settings.get("language", "en")
         ollama_model      = settings.get("ollama_model", OLLAMA_MODEL)
 
-        if not self.upload_path:
-            return {"error": "No file selected. Please use Browse Files first."}
+        if not self._upload_path:
+            return {"error": "No file has been selected. Please use Browse Files first."}
 
-        filepath          = self.upload_path
-        source_label      = f"File: {Path(filepath).name}"
-        self.upload_path  = None
+        filepath         = self._upload_path
+        source_label     = f"File: {Path(filepath).name}"
+        self._upload_path = None
 
         if not check_ollama():
-            self._jlog("Ollama not running -- extractive summary will be used", "warn")
+            self._jlog("Ollama is not running — an extractive summary will be used.", "warn")
         elif not check_ollama_model(ollama_model):
-            self._jlog(f"Model '{ollama_model}' not pulled. "
-                       f"Run: ollama pull {ollama_model}", "warn")
+            self._jlog(
+                f"Model '{ollama_model}' has not been pulled. "
+                f"Run: ollama pull {ollama_model}", "warn")
 
         t0 = time.time()
         try:
-            self._jlog(f"Processing: {Path(filepath).name} | "
-                       f"whisper={model_name} | lang={language} | llm={ollama_model}")
+            self._jlog(
+                f"Processing: {Path(filepath).name} | "
+                f"whisper={model_name} | lang={language} | llm={ollama_model}")
 
             full_transcript, whisper_segments, chunk_texts = \
-                self.transcriber.transcribe_file(
+                self._transcriber.transcribe_file(
                     filepath, model_name=model_name,
                     on_status=self._jlog, language=language)
 
             if not full_transcript.strip():
-                return {"error": "No speech detected. "
-                        "Try a larger Whisper model (medium/large) or better audio."}
+                return {"error": (
+                    "No speech was detected, or the audio could not be decoded. "
+                    "Check the Activity Log for decoder errors. If the log is clean, "
+                    "try a larger Whisper model (medium)."
+                )}
 
-            self._jlog(f"Transcript: {len(full_transcript.split())} words")
+            self._jlog(f"Transcript: {len(full_transcript.split())} words.")
 
             speaker_turns = None
             if do_diar and whisper_segments and hf_token:
@@ -1179,23 +1236,18 @@ class API:
                         wav_path, whisper_segments, on_status=self._jlog)
                     if speaker_turns:
                         speakers = set(t["speaker"] for t in speaker_turns)
-                        self._jlog(f"Speakers: {', '.join(speakers)}")
+                        self._jlog(f"Speakers identified: {', '.join(speakers)}")
                 finally:
                     if is_temp and Path(wav_path).exists():
                         os.remove(wav_path)
 
-            self._jlog("Extracting meeting metadata...")
-            analysis = self.extractor.extract(
-                clean_transcript(full_transcript), on_status=self._jlog)
-
             if use_chunk_summary and chunk_texts:
-                self._jlog("Generating structured MOM...")
-                sections = self.summariser.summarise_from_chunks(
+                self._jlog("Generating structured MOM from chunks...")
+                sections = self._summariser.summarise_from_chunks(
                     chunk_texts, model=ollama_model, on_status=self._jlog)
             else:
-                sections = self.summariser.summarise(
+                sections = self._summariser.summarise(
                     full_transcript, speaker_turns=speaker_turns,
-                    n=int(settings.get("summary_sentences", 8)),
                     on_status=self._jlog, model=ollama_model)
 
             full_transcript = None
@@ -1206,18 +1258,12 @@ class API:
                 "title":  title,
                 "date":   datetime.now().strftime("%d %B %Y, %H:%M"),
                 "source": source_label,
-                "dates":  analysis["dates"],
-                "orgs":   analysis["orgs"],
             }
             body       = build_mom_body(mom, sections)
             total_time = time.time() - t0
-            self._jlog(f"MOM generated in {total_time:.1f}s!")
-            return {
-                "body":    body,
-                "dates":   mom["dates"],
-                "orgs":    mom["orgs"],
-                "elapsed": round(total_time, 1),
-            }
+            self._jlog(f"MOM generated in {total_time:.1f}s.")
+            return {"body": body, "elapsed": round(total_time, 1)}
+
         except Exception as e:
             import traceback; traceback.print_exc()
             return {"error": str(e)}
@@ -1234,19 +1280,16 @@ class API:
         t0 = time.time()
         try:
             self._jlog("Transcribing live recording...")
-            transcript = self.transcriber.transcribe_live(
-                self.audio_q, model_name=model_name,
+            transcript = self._transcriber.transcribe_live(
+                self._audio_q, model_name=model_name,
                 on_status=self._jlog, on_sentence=self._jsentence,
                 language=language)
             if not transcript.strip():
-                return {"error": "No speech detected."}
-            self._jlog(f"Transcript: {len(transcript.split())} words")
+                return {"error": "No speech was detected in the recording."}
+            self._jlog(f"Transcript: {len(transcript.split())} words.")
 
-            analysis = self.extractor.extract(
-                clean_transcript(transcript), on_status=self._jlog)
-            sections = self.summariser.summarise(
+            sections = self._summariser.summarise(
                 transcript,
-                n=int(settings.get("summary_sentences", 8)),
                 on_status=self._jlog,
                 model=settings.get("ollama_model", OLLAMA_MODEL))
 
@@ -1257,12 +1300,10 @@ class API:
                 "title":  title,
                 "date":   datetime.now().strftime("%d %B %Y, %H:%M"),
                 "source": "Live Recording",
-                "dates":  analysis["dates"],
-                "orgs":   analysis["orgs"],
             }
             body = build_mom_body(mom, sections)
-            self._jlog(f"MOM generated in {time.time()-t0:.1f}s!")
-            return {"body": body, "dates": mom["dates"], "orgs": mom["orgs"]}
+            self._jlog(f"MOM generated in {time.time()-t0:.1f}s.")
+            return {"body": body}
         except Exception as e:
             return {"error": str(e)}
 
@@ -1276,15 +1317,13 @@ class API:
         settings = load_settings()
         t0 = time.time()
         try:
-            transcript = self.transcriber.process_text(raw_text, self._jlog, self._jsentence)
+            transcript = self._transcriber.process_text(
+                raw_text, self._jlog, self._jsentence)
             if not transcript.strip():
-                return {"error": "No text provided."}
+                return {"error": "No text was provided."}
 
-            analysis = self.extractor.extract(
-                clean_transcript(transcript), on_status=self._jlog)
-            sections = self.summariser.summarise(
+            sections = self._summariser.summarise(
                 transcript,
-                n=int(settings.get("summary_sentences", 8)),
                 on_status=self._jlog,
                 model=settings.get("ollama_model", OLLAMA_MODEL))
 
@@ -1295,17 +1334,16 @@ class API:
                 "title":  title,
                 "date":   datetime.now().strftime("%d %B %Y, %H:%M"),
                 "source": "Pasted Transcript",
-                "dates":  analysis["dates"],
-                "orgs":   analysis["orgs"],
             }
             body = build_mom_body(mom, sections)
-            self._jlog(f"MOM generated in {time.time()-t0:.1f}s!")
-            return {"body": body, "dates": mom["dates"], "orgs": mom["orgs"]}
+            self._jlog(f"MOM generated in {time.time()-t0:.1f}s.")
+            return {"body": body}
         except Exception as e:
             return {"error": str(e)}
 
     def save_settings(self, data):
-        save_settings_file(data); return "ok"
+        save_settings_file(data)
+        return "ok"
 
     def load_settings(self):
         return load_settings()
@@ -1316,10 +1354,11 @@ class API:
 # ======================================================================
 if __name__ == '__main__':
     print("=" * 68)
-    print("  MEETING MOM TOOL  v9  -- Streamlined MOM Edition")
-    print(f"  LLM    : {OLLAMA_MODEL}  |  num_ctx={OLLAMA_CTX}  |  temp=0")
-    print(f"  Output : Meeting Details + Agenda + Discussion + Decisions + Next Steps")
-    print(f"  Whisper: beam=5, best_of=5, condition_on_prev=True")
+    print("  MEETING MOM TOOL  v10  —  Professional MOM Edition")
+    print(f"  LLM     : {OLLAMA_MODEL}  |  num_ctx={OLLAMA_CTX}  |  temp=0  |  seed=42")
+    print(f"  Points  : 4–10 discussion points, scaled by transcript length")
+    print(f"  Quality : Grammar/spelling enforced via prompt rules")
+    print(f"  Whisper : beam=5, best_of=5, VAD=true, condition_on_prev=true")
     print("=" * 68)
 
     if check_ollama():
@@ -1333,16 +1372,14 @@ if __name__ == '__main__':
         print("                  Run: ollama serve")
         print(f"                  Then: ollama pull {OLLAMA_MODEL}")
 
-    try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=5)
-        print("ffmpeg        --  available")
-    except FileNotFoundError:
-        print("ffmpeg        --  NOT FOUND (brew install ffmpeg / choco install ffmpeg)")
+    _ff = find_ffmpeg()
+    print(f"ffmpeg        --  {'available (' + _ff + ')' if _ff else 'not found (optional: built-in decoder is used)'}")
 
     try:
-        import sounddevice; print("sounddevice   --  available")
+        import sounddevice
+        print("sounddevice   --  available")
     except ImportError:
-        print("sounddevice   -- not installed (pip install sounddevice)")
+        print("sounddevice   --  not installed (pip install sounddevice)")
 
     print("\n-- Input Devices -------------------------------------------------")
     try:
@@ -1353,12 +1390,24 @@ if __name__ == '__main__':
         print(f"  Could not list devices: {e}")
     print("-" * 68)
 
+    html_path = Path(__file__).resolve().parent / "mom.html"
+    if not html_path.exists():
+        print(f"ERROR: mom.html not found at {html_path}")
+        print("Place mom.html in the same folder as main.py.")
+        input("Press Enter to exit...")
+        raise SystemExit(1)
+
     api    = API()
     window = webview.create_window(
-        title="Meeting MOM Tool v9",
-        url=f"file://{os.path.abspath('mom.html')}",
+        title="Meeting MOM Tool v10",
+        url=str(html_path),
         js_api=api,
         width=1200, height=860,
-        min_size=(900, 640), resizable=True)
-    api.window = window
-    webview.start(gui='edgechromium')
+        min_size=(900, 640),
+        resizable=True)
+    api._window = window          # underscore = hidden from pywebview's introspection
+    try:
+        webview.start(gui='edgechromium')
+    except Exception as e:
+        print(f"WebView2 start failed ({e}); retrying with default renderer...")
+        webview.start()
